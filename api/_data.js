@@ -9,6 +9,7 @@ export function createEmptyData(user = {}) {
     expenses: [],
     fixedBills: [],
     cards: [],
+    paidInvoices: [],
     goals: [],
     debts: [],
     history: [{ at: new Date().toISOString(), action: 'Conta criada vazia' }]

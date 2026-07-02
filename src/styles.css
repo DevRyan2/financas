@@ -83,6 +83,23 @@ select:focus {
   border-color: var(--accent);
 }
 
+input[type="number"] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.money-input::placeholder {
+  color: var(--muted);
+  opacity: 0.78;
+}
+
 .app.light,
 .login.light {
   color-scheme: light;

@@ -51,6 +51,7 @@ function createEmptyData(user = {}) {
     expenses: [],
     fixedBills: [],
     cards: [],
+    paidInvoices: [],
     goals: [],
     debts: [],
     history: [{ at: new Date().toISOString(), action: 'Conta criada vazia' }]
@@ -139,22 +140,70 @@ function monthDate(month) {
   return new Date(`${month}-02T12:00:00`);
 }
 
-function cardPurchaseInfo(purchase) {
+function parseLocalDate(date) {
+  if (date instanceof Date) return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12);
+  const [year, month, day] = String(date).slice(0, 10).split('-').map(Number);
+  return new Date(year, month - 1, day, 12);
+}
+
+function daysInMonth(date) {
+  return new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+}
+
+function dateWithDay(date, day) {
+  return new Date(date.getFullYear(), date.getMonth(), Math.min(Number(day), daysInMonth(date)));
+}
+
+function invoiceMonthForPurchase(date, closingDay) {
+  const purchaseDate = parseLocalDate(date);
+  return ym(purchaseDate.getDate() <= Number(closingDay) ? addMonths(purchaseDate, -1) : purchaseDate);
+}
+
+function invoiceDates(invoiceMonth, card) {
+  const reference = monthDate(invoiceMonth);
+  const previous = addMonths(reference, -1);
+  const periodStart = new Date(previous.getFullYear(), previous.getMonth(), Math.min(Number(card.closingDay), daysInMonth(previous)) + 1);
+  const closingDate = dateWithDay(reference, card.closingDay);
+  const dueReference = addMonths(reference, 1);
+  const dueDate = dateWithDay(dueReference, card.dueDay);
+  return {
+    periodStart: iso(periodStart),
+    periodEnd: iso(closingDate),
+    closingDate: iso(closingDate),
+    dueDate: iso(dueDate),
+    dueMonth: ym(dueDate)
+  };
+}
+
+function paidInvoiceKey(cardName, invoiceMonth) {
+  return `${cardName}::${invoiceMonth}`;
+}
+
+function isInvoicePaid(data, cardName, invoiceMonth) {
+  return (data.paidInvoices || []).some((invoice) => paidInvoiceKey(invoice.card, invoice.invoiceMonth) === paidInvoiceKey(cardName, invoiceMonth));
+}
+
+function cardPurchaseInfo(purchase, card) {
   const installments = Math.max(1, Number(purchase.totalInstallments || purchase.installments || 1));
   const paidInstallments = Math.max(0, Math.min(installments, Number(purchase.paidInstallments || 0)));
   const installmentValue = Number(purchase.installmentValue || (Number(purchase.value || 0) / installments));
-  const firstDueMonth = purchase.firstDueMonth || ym(addMonths(new Date(purchase.date || today), 1));
-  const stopMonth = ym(addMonths(monthDate(firstDueMonth), Math.max(0, installments - paidInstallments - 1)));
-  return { installments, paidInstallments, installmentValue, firstDueMonth, stopMonth, remainingInstallments: Math.max(0, installments - paidInstallments) };
+  const firstInvoiceMonth = purchase.firstDueMonth && paidInstallments > 0
+    ? ym(addMonths(monthDate(purchase.firstDueMonth), -1))
+    : invoiceMonthForPurchase(purchase.date || today, card.closingDay);
+  const stopMonth = ym(addMonths(monthDate(firstInvoiceMonth), Math.max(0, installments - paidInstallments - 1)));
+  return { installments, paidInstallments, installmentValue, firstInvoiceMonth, stopMonth, remainingInstallments: Math.max(0, installments - paidInstallments) };
 }
 
-function getCardInstallments(cards, baseDate = today, horizon = 12) {
+function getCardInstallments(cards, baseDate = today, horizon = 12, data = {}) {
   const rows = [];
   cards.forEach((card) => {
     (card.purchases || []).forEach((purchase) => {
-      const info = cardPurchaseInfo(purchase);
+      const info = cardPurchaseInfo(purchase, card);
       for (let index = info.paidInstallments; index < info.installments; index += 1) {
-        const due = addMonths(monthDate(info.firstDueMonth), index - info.paidInstallments);
+        const invoiceMonth = ym(addMonths(monthDate(info.firstInvoiceMonth), index - info.paidInstallments));
+        const dates = invoiceDates(invoiceMonth, card);
+        const due = new Date(`${dates.dueDate}T12:00:00`);
+        const paid = isInvoicePaid(data, card.name, invoiceMonth);
         if (due >= new Date(baseDate.getFullYear(), baseDate.getMonth() - 2, 1) && rows.length < 500) {
           rows.push({
             id: `${purchase.id}-${index}`,
@@ -162,8 +211,14 @@ function getCardInstallments(cards, baseDate = today, horizon = 12) {
             card: card.name,
             description: purchase.description,
             value: info.installmentValue,
-            date: iso(new Date(due.getFullYear(), due.getMonth(), card.dueDay)),
-            month: ym(due),
+            date: dates.dueDate,
+            month: dates.dueMonth,
+            invoiceMonth,
+            periodStart: dates.periodStart,
+            periodEnd: dates.periodEnd,
+            closingDate: dates.closingDate,
+            dueDate: dates.dueDate,
+            paid,
             installment: index + 1,
             installments: info.installments,
             category: purchase.category
@@ -186,16 +241,22 @@ function fixedBillsForMonth(fixedBills, date) {
 
 function calculate(data, selectedMonth) {
   const selectedDate = new Date(`${selectedMonth}-02T12:00:00`);
-  const cardInstallments = getCardInstallments(data.cards, selectedDate, 18);
+  const todayIso = iso(today);
+  const cardInstallments = getCardInstallments(data.cards, selectedDate, 18, data);
   const monthIncomes = data.incomes.filter((item) => sameMonth(item.date, selectedMonth));
   const monthExpenses = data.expenses.filter((item) => sameMonth(item.date, selectedMonth));
   const monthBills = fixedBillsForMonth(data.fixedBills, selectedDate);
-  const monthCards = cardInstallments.filter((item) => item.month === selectedMonth);
-  const received = monthIncomes.filter((i) => i.status === 'recebido').reduce((sum, i) => sum + valueOf(i), 0);
-  const pendingIncome = monthIncomes.filter((i) => i.status !== 'recebido').reduce((sum, i) => sum + valueOf(i), 0);
+  const monthCards = cardInstallments.filter((item) => item.month === selectedMonth && !item.paid);
+  const receivedIncomes = data.incomes.filter((i) => i.status === 'recebido' || i.date <= todayIso);
+  const futureIncomes = data.incomes.filter((i) => i.status !== 'recebido' && i.date > todayIso);
+  const received = monthIncomes.filter((i) => i.status === 'recebido' || i.date <= todayIso).reduce((sum, i) => sum + valueOf(i), 0);
+  const pendingIncome = monthIncomes.filter((i) => i.status !== 'recebido' && i.date > todayIso).reduce((sum, i) => sum + valueOf(i), 0);
+  const paidExpenses = data.expenses.filter((e) => e.status === 'pago');
   const paid = monthExpenses.filter((e) => e.status === 'pago').reduce((sum, e) => sum + valueOf(e), 0);
   const pendingExpenses = monthExpenses.filter((e) => e.status !== 'pago').reduce((sum, e) => sum + valueOf(e), 0) + monthBills.reduce((sum, e) => sum + valueOf(e), 0) + monthCards.reduce((sum, e) => sum + valueOf(e), 0);
-  const balance = data.accounts.reduce((sum, account) => sum + Number(account.balance), 0);
+  const manualBalance = data.accounts.reduce((sum, account) => sum + Number(account.balance), 0);
+  const paidInvoiceTotal = (data.paidInvoices || []).filter((invoice) => invoice.affectsBalance !== false).reduce((sum, invoice) => sum + Number(invoice.value || 0), 0);
+  const balance = manualBalance + receivedIncomes.reduce((sum, i) => sum + valueOf(i), 0) - paidExpenses.reduce((sum, e) => sum + valueOf(e), 0) - paidInvoiceTotal;
   const invested = data.investments.reduce((sum, inv) => sum + Number(inv.value), 0);
   const debt = data.debts.reduce((sum, d) => sum + Number(d.remaining), 0);
   const totalIn = monthIncomes.reduce((sum, i) => sum + valueOf(i), 0);
@@ -205,13 +266,13 @@ function calculate(data, selectedMonth) {
   const available = balance + pendingIncome - pendingExpenses;
   const essential = [...monthExpenses, ...monthBills].filter((e) => e.essential || ['Aluguel', 'Mercado', 'Energia', 'Água', 'Internet'].includes(e.category)).reduce((sum, e) => sum + valueOf(e), 0);
   const score = Math.max(10, Math.min(99, Math.round(72 + (totalIn - totalOut) / Math.max(totalIn, 1) * 25 - debt / 15000 * 10)));
-  return { cardInstallments, monthIncomes, monthExpenses, monthBills, monthCards, received, pendingIncome, paid, pendingExpenses, balance, invested, debt, totalIn, totalOut, finalMonth, saved, available, essential, score };
+  return { cardInstallments, monthIncomes, monthExpenses, monthBills, monthCards, received, pendingIncome, futureIncomes, paid, pendingExpenses, balance, invested, debt, totalIn, totalOut, finalMonth, saved, available, essential, score };
 }
 
 function projections(data, selectedMonth) {
   const base = new Date(`${selectedMonth}-02T12:00:00`);
   const rows = [];
-  let rolling = data.accounts.reduce((sum, account) => sum + Number(account.balance), 0);
+  let rolling = calculate(data, selectedMonth).balance;
   for (let index = 0; index < 12; index += 1) {
     const date = addMonths(base, index);
     const month = ym(date);
@@ -290,6 +351,17 @@ function App() {
 
   const toggleTheme = () => updateData((current) => ({ ...current, settings: { ...current.settings, theme: current.settings.theme === 'dark' ? 'light' : 'dark' } }), 'Tema alternado');
 
+  useEffect(() => {
+    if (!session.email) return;
+    const todayIso = iso(today);
+    const hasReceivableDue = data.incomes.some((income) => income.status !== 'recebido' && income.date <= todayIso);
+    if (!hasReceivableDue) return;
+    updateData((current) => ({
+      ...current,
+      incomes: current.incomes.map((income) => income.status !== 'recebido' && income.date <= todayIso ? { ...income, status: 'recebido' } : income)
+    }), 'Recebimentos futuros confirmados automaticamente');
+  }, [session.email, data.incomes]);
+
   if (session.loading && !session.email) {
     return <div className={`login ${loginTheme}`}><section className="login-panel"><p className="eyebrow">Finance OS</p><h1>Carregando sua sessão...</h1></section></div>;
   }
@@ -322,7 +394,7 @@ function App() {
         {view === 'entries' && <Transactions type="incomes" title="Entradas" rows={data.incomes} query={query} onAdd={() => setModal('income')} onUpdate={(rows) => updateData((d) => ({ ...d, incomes: rows }), 'Entrada atualizada')} />}
         {view === 'expenses' && <Transactions type="expenses" title="Saídas" rows={data.expenses} query={query} onAdd={() => setModal('expense')} onUpdate={(rows) => updateData((d) => ({ ...d, expenses: rows }), 'Gasto atualizado')} />}
         {view === 'fixed' && <FixedBills rows={data.fixedBills} onAdd={() => setModal('bill')} onUpdate={(rows) => updateData((d) => ({ ...d, fixedBills: rows }), 'Conta fixa atualizada')} />}
-        {view === 'cards' && <Cards cards={data.cards} installments={calc.cardInstallments} onAdd={() => setModal('card')} onPurchase={() => setModal('purchase')} onUpdate={(cards) => updateData((d) => ({ ...d, cards }), 'Cartão atualizado')} />}
+        {view === 'cards' && <Cards data={data} cards={data.cards} installments={calc.cardInstallments} onAdd={() => setModal('card')} onPurchase={() => setModal('purchase')} onPaidInvoice={() => setModal('paidInvoice')} updateData={updateData} onUpdate={(cards) => updateData((d) => ({ ...d, cards }), 'Cartão atualizado')} />}
         {view === 'planning' && <Planning calc={calc} forecast={forecast} data={data} scenario={scenario} setScenario={setScenario} />}
         {view === 'reports' && <Reports calc={calc} forecast={forecast} categories={categories} data={data} selectedMonth={selectedMonth} />}
         {view === 'goals' && <Goals data={data} calc={calc} onAdd={() => setModal('goal')} onUpdate={(goals) => updateData((d) => ({ ...d, goals }), 'Meta atualizada')} />}
@@ -484,6 +556,7 @@ function Dashboard({ data, calc, forecast, categories, setView }) {
       </section>
       <section className="three-col">
         <Panel title="Alertas inteligentes"><Alerts calc={calc} categories={categories} data={data} /></Panel>
+        <Panel title="Recebimentos Futuros"><FutureReceivables rows={calc.futureIncomes} /></Panel>
         <Panel title="Próximas metas"><MiniGoals goals={data.goals} /></Panel>
         <Panel title="Faturas futuras"><FutureCards rows={calc.cardInstallments.slice(0, 6)} /></Panel>
       </section>
@@ -543,8 +616,12 @@ function MiniGoals({ goals }) {
   return <div className="list">{goals.map((goal) => <p key={goal.id}><Target size={16} /><span><strong>{goal.name}</strong><Progress value={goal.saved / goal.target * 100} label={`${brl.format(goal.saved)} de ${brl.format(goal.target)}`} /></span></p>)}</div>;
 }
 
+function FutureReceivables({ rows }) {
+  return <div className="list">{rows.length ? rows.slice(0, 6).map((row) => <p key={row.id}><ArrowDownCircle size={16} /><span><strong>{row.description || row.category}</strong>{row.date} · {brl.format(row.value)}</span></p>) : <p><Check size={16} /><span><strong>Nada pendente</strong>Recebimentos futuros aparecerão aqui.</span></p>}</div>;
+}
+
 function FutureCards({ rows }) {
-  return <div className="list">{rows.map((row) => <p key={row.id}><CreditCard size={16} /><span><strong>{row.description}</strong>{row.card} · {row.installment}/{row.installments} · {brl.format(row.value)}</span></p>)}</div>;
+  return <div className="list">{rows.filter((row) => !row.paid).map((row) => <p key={row.id}><CreditCard size={16} /><span><strong>{row.description}</strong>{row.card} · fatura {monthName(monthDate(row.invoiceMonth))} · vence {row.dueDate} · {brl.format(row.value)}</span></p>)}</div>;
 }
 
 function Progress({ value, label }) {
@@ -564,36 +641,55 @@ function FixedBills({ rows, onAdd, onUpdate }) {
   return <Panel title="Contas recorrentes" action={<button className="primary" onClick={onAdd}><Plus size={16} /> Conta fixa</button>}><DataTable rows={rows} columns={['name', 'category', 'dueDay', 'value', 'reminder', 'status']} onDelete={(id) => onUpdate(rows.filter((row) => row.id !== id))} /></Panel>;
 }
 
-function Cards({ cards, installments, onAdd, onPurchase, onUpdate }) {
+function Cards({ data, cards, installments, onAdd, onPurchase, onPaidInvoice, updateData, onUpdate }) {
   const invoiceSummary = Object.values(installments.reduce((map, item) => {
-    const key = `${item.card}-${item.month}`;
-    map[key] ||= { id: key, card: item.card, month: item.month, total: 0, count: 0 };
+    if (item.paid) return map;
+    const key = `${item.card}-${item.invoiceMonth}`;
+    map[key] ||= { id: key, card: item.card, invoiceMonth: item.invoiceMonth, periodStart: item.periodStart, periodEnd: item.periodEnd, closingDate: item.closingDate, dueDate: item.dueDate, total: 0, count: 0 };
     map[key].total += Number(item.value);
     map[key].count += 1;
     return map;
-  }, {})).sort((a, b) => a.month.localeCompare(b.month)).slice(0, 8);
+  }, {})).sort((a, b) => a.dueDate.localeCompare(b.dueDate)).slice(0, 8);
 
   const removePurchase = (cardId, purchaseId) => {
     onUpdate(cards.map((card) => card.id === cardId ? { ...card, purchases: (card.purchases || []).filter((purchase) => purchase.id !== purchaseId) } : card));
+  };
+
+  const payInvoice = (invoice) => {
+    const paidInvoice = {
+      id: crypto.randomUUID(),
+      card: invoice.card,
+      invoiceMonth: invoice.invoiceMonth,
+      periodStart: invoice.periodStart,
+      periodEnd: invoice.periodEnd,
+      closingDate: invoice.closingDate,
+      dueDate: invoice.dueDate,
+      paidAt: iso(today),
+      value: Number(invoice.total),
+      affectsBalance: true
+    };
+    updateData((current) => ({ ...current, paidInvoices: [...(current.paidInvoices || []), paidInvoice] }), 'Fatura paga');
   };
 
   return (
     <div className="grid-page">
       <section className="card-grid">{cards.map((card) => {
         const used = (card.purchases || []).reduce((sum, purchase) => {
-          const info = cardPurchaseInfo(purchase);
+          const info = cardPurchaseInfo(purchase, card);
           return sum + info.installmentValue * info.remainingInstallments;
         }, 0);
         return <div className="credit" key={card.id}><div><CreditCard /><strong>{card.name}</strong></div><p>Limite {brl.format(card.limit)}</p><Progress value={used / Math.max(1, card.limit) * 100} label={`Disponível ${brl.format(card.limit - used)}`} /><span>Melhor compra dia {card.bestDay} · Fecha dia {card.closingDay} · Vence dia {card.dueDay}</span><button className="ghost" onClick={() => onUpdate(cards.filter((c) => c.id !== card.id))}><X size={16} /> Remover</button></div>;
       })}</section>
-      <Panel title="Resumo das próximas faturas">
+      <Panel title="Faturas pendentes">
         <div className="invoice-grid">
           {invoiceSummary.length ? invoiceSummary.map((invoice) => (
             <div className="invoice" key={invoice.id}>
               <span>{invoice.card}</span>
-              <strong>{monthName(monthDate(invoice.month))}</strong>
+              <strong>Fatura {monthName(monthDate(invoice.invoiceMonth))}</strong>
               <p>{brl.format(invoice.total)}</p>
-              <em>{invoice.count} lançamento{invoice.count === 1 ? '' : 's'}</em>
+              <em>{invoice.periodStart} até {invoice.periodEnd}</em>
+              <em>Fecha {invoice.closingDate} · vence {invoice.dueDate}</em>
+              <button className="primary" onClick={() => payInvoice(invoice)}><Check size={16} /> Pagar Fatura</button>
             </div>
           )) : <p className="empty">Cadastre um cartão e suas parcelas para ver as faturas futuras.</p>}
         </div>
@@ -601,12 +697,12 @@ function Cards({ cards, installments, onAdd, onPurchase, onUpdate }) {
       <Panel title="Compras e parcelamentos cadastrados">
         <div className="purchase-list">
           {cards.flatMap((card) => (card.purchases || []).map((purchase) => ({ card, purchase }))).map(({ card, purchase }) => {
-            const info = cardPurchaseInfo(purchase);
+            const info = cardPurchaseInfo(purchase, card);
             return (
               <div className="purchase-item" key={purchase.id}>
                 <div>
                   <strong>{purchase.description}</strong>
-                  <span>{card.name} · {brl.format(info.installmentValue)} · paga {info.paidInstallments}/{info.installments} · termina em {monthName(monthDate(info.stopMonth))}</span>
+                  <span>{card.name} · {brl.format(info.installmentValue)} · paga {info.paidInstallments}/{info.installments} · termina na fatura {monthName(monthDate(info.stopMonth))}</span>
                 </div>
                 <button className="icon danger" onClick={() => removePurchase(card.id, purchase.id)} title="Remover compra"><X size={16} /></button>
               </div>
@@ -615,8 +711,11 @@ function Cards({ cards, installments, onAdd, onPurchase, onUpdate }) {
           {!cards.some((card) => (card.purchases || []).length) && <p className="empty">Nenhuma compra cadastrada ainda.</p>}
         </div>
       </Panel>
-      <Panel title="Compras e parcelas futuras" action={<><button onClick={onAdd}><Plus size={16} /> Cartão</button><button className="primary" onClick={onPurchase}><Plus size={16} /> Compra</button></>}>
-        <DataTable rows={installments} columns={['card', 'description', 'date', 'installment', 'installments', 'value']} />
+      <Panel title="Compras e parcelas futuras" action={<><button onClick={onAdd}><Plus size={16} /> Cartão</button><button onClick={onPaidInvoice}><Plus size={16} /> Fatura paga antiga</button><button className="primary" onClick={onPurchase}><Plus size={16} /> Compra</button></>}>
+        <DataTable rows={installments} columns={['card', 'description', 'invoiceMonth', 'periodEnd', 'date', 'installment', 'installments', 'value']} />
+      </Panel>
+      <Panel title="Faturas Pagas">
+        <DataTable rows={[...(data.paidInvoices || [])].sort((a, b) => b.paidAt.localeCompare(a.paidAt))} columns={['card', 'invoiceMonth', 'periodStart', 'periodEnd', 'closingDate', 'dueDate', 'paidAt', 'value']} />
       </Panel>
     </div>
   );
@@ -759,13 +858,31 @@ function DataTable({ rows, columns, onDelete }) {
 }
 
 function label(key) {
-  return ({ description: 'Descrição', category: 'Categoria', date: 'Data', account: 'Conta', status: 'Status', value: 'Valor', method: 'Pagamento', installments: 'Parcelas', currentInstallment: 'Atual', name: 'Nome', dueDay: 'Vencimento', reminder: 'Lembrete', card: 'Cartão', installment: 'Parcela', type: 'Tipo', installmentValue: 'Valor da parcela', totalInstallments: 'Total de parcelas', paidInstallments: 'Parcelas já pagas', firstDueMonth: 'Mês da próxima fatura' })[key] || key;
+  return ({ description: 'Descrição', category: 'Categoria', date: 'Data', account: 'Conta', status: 'Status', value: 'Valor', method: 'Pagamento', installments: 'Parcelas', currentInstallment: 'Atual', name: 'Nome', dueDay: 'Vencimento', reminder: 'Lembrete', card: 'Cartão', installment: 'Parcela', type: 'Tipo', installmentValue: 'Valor da parcela', totalInstallments: 'Total de parcelas', paidInstallments: 'Parcelas já pagas', firstDueMonth: 'Próxima fatura', invoiceMonth: 'Fatura', periodStart: 'Início', periodEnd: 'Fechamento', closingDate: 'Data de fechamento', dueDate: 'Vencimento', paidAt: 'Pago em' })[key] || key;
 }
 
 function formatCell(value, key) {
   if (['value', 'total', 'remaining', 'saved'].includes(key)) return brl.format(Number(value || 0));
+  if (['invoiceMonth', 'firstDueMonth'].includes(key) && value) return monthName(monthDate(value));
   if (typeof value === 'boolean') return value ? 'Sim' : 'Não';
   return value ?? '-';
+}
+
+function parseMoney(value) {
+  if (typeof value === 'number') return value;
+  const cleaned = String(value || '').replace(/[^\d,.-]/g, '').replace(/\./g, '').replace(',', '.');
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function formatMoneyInput(value) {
+  if (value === '' || value === null || value === undefined) return '';
+  return brl.format(parseMoney(value));
+}
+
+function normalizeMoneyFields(form, fields) {
+  const moneyNames = new Set(fields.filter((field) => field.type === 'money').map((field) => field.name));
+  return Object.fromEntries(Object.entries(form).map(([key, value]) => [key, moneyNames.has(key) ? parseMoney(value) : value]));
 }
 
 function FinanceModal({ modal, data, close, updateData }) {
@@ -773,7 +890,7 @@ function FinanceModal({ modal, data, close, updateData }) {
   const [form, setForm] = useState(schema.initial);
   const save = (event) => {
     event.preventDefault();
-    const item = { ...form, id: crypto.randomUUID() };
+    const item = { ...normalizeMoneyFields(form, schema.fields), id: crypto.randomUUID() };
     updateData((current) => schema.save(current, item), schema.label);
     close();
   };
@@ -781,7 +898,7 @@ function FinanceModal({ modal, data, close, updateData }) {
     <div className="modal-backdrop" onMouseDown={close}>
       <form className="modal" onMouseDown={(event) => event.stopPropagation()} onSubmit={save}>
         <div className="panel-head"><h2>{schema.title}</h2><button className="icon" type="button" onClick={close}><X size={18} /></button></div>
-        <div className="form-grid">{schema.fields.map((field) => <label key={field.name}><span>{field.label}</span>{field.type === 'select' ? <select value={form[field.name]} onChange={(e) => setForm({ ...form, [field.name]: e.target.value })}>{field.options.map((option) => <option key={option}>{option}</option>)}</select> : <input type={field.type || 'text'} value={form[field.name]} onChange={(e) => setForm({ ...form, [field.name]: field.type === 'number' ? Number(e.target.value) : e.target.value })} />}</label>)}</div>
+        <div className="form-grid">{schema.fields.map((field) => <label key={field.name}><span>{field.label}</span>{field.type === 'select' ? <select value={form[field.name]} onChange={(e) => setForm({ ...form, [field.name]: e.target.value })}>{field.options.map((option) => <option key={option}>{option}</option>)}</select> : field.type === 'money' ? <input className="money-input" type="text" inputMode="decimal" placeholder="Ex: 720,00" value={form[field.name] ?? ''} onChange={(e) => setForm({ ...form, [field.name]: e.target.value })} onBlur={() => setForm((current) => ({ ...current, [field.name]: formatMoneyInput(current[field.name]) }))} onFocus={() => setForm((current) => ({ ...current, [field.name]: current[field.name] ? String(current[field.name]).replace(/[^\d,.-]/g, '') : '' }))} /> : <input type={field.type || 'text'} value={form[field.name] ?? ''} onChange={(e) => setForm({ ...form, [field.name]: field.type === 'number' ? (e.target.value === '' ? '' : Number(e.target.value)) : e.target.value })} />}</label>)}</div>
         <button className="primary wide" type="submit"><Check size={18} /> Salvar</button>
       </form>
     </div>
@@ -789,42 +906,52 @@ function FinanceModal({ modal, data, close, updateData }) {
 }
 
 function getSchema(modal, data) {
-  const common = { date: iso(today), value: 0 };
+  const common = { date: iso(today), value: '' };
   const schemas = {
     quick: { title: 'Novo lançamento rápido', label: 'Lançamento rápido', initial: { ...common, category: 'Outros', description: 'Novo lançamento', account: 'Conta principal', recurring: false, status: 'pendente' }, fields: moneyFields(['description', 'value', 'date', 'category', 'account', 'status']), save: (d, item) => ({ ...d, expenses: [...d.expenses, { ...item, method: 'PIX', installments: 1, currentInstallment: 1, notes: item.description }] }) },
     income: { title: 'Adicionar entrada', label: 'Entrada adicionada', initial: { ...common, category: 'Salário', description: '', account: 'Conta principal', recurring: false, status: 'recebido' }, fields: moneyFields(['description', 'value', 'date', 'category', 'account', 'status']), save: (d, item) => ({ ...d, incomes: [...d.incomes, item] }) },
     expense: { title: 'Adicionar saída', label: 'Gasto adicionado', initial: { ...common, category: 'Mercado', method: 'PIX', installments: 1, currentInstallment: 1, notes: '', status: 'pendente', essential: false }, fields: moneyFields(['category', 'value', 'date', 'method', 'installments', 'currentInstallment', 'notes', 'status']), save: (d, item) => ({ ...d, expenses: [...d.expenses, item] }) },
-    bill: { title: 'Adicionar despesa fixa', label: 'Conta fixa adicionada', initial: { name: '', category: 'Internet', value: 0, dueDay: 10, monthly: true, reminder: true, status: 'pendente' }, fields: moneyFields(['name', 'category', 'value', 'dueDay', 'status']), save: (d, item) => ({ ...d, fixedBills: [...d.fixedBills, item] }) },
-    card: { title: 'Adicionar cartão', label: 'Cartão adicionado', initial: { name: '', limit: 0, bestDay: 20, closingDay: 14, dueDay: 21, purchases: [] }, fields: moneyFields(['name', 'limit', 'bestDay', 'closingDay', 'dueDay']), save: (d, item) => ({ ...d, cards: [...d.cards, item] }) },
+    bill: { title: 'Adicionar despesa fixa', label: 'Conta fixa adicionada', initial: { name: '', category: 'Internet', value: '', dueDay: 10, monthly: true, reminder: true, status: 'pendente' }, fields: moneyFields(['name', 'category', 'value', 'dueDay', 'status']), save: (d, item) => ({ ...d, fixedBills: [...d.fixedBills, item] }) },
+    card: { title: 'Adicionar cartão', label: 'Cartão adicionado', initial: { name: '', limit: '', bestDay: 8, closingDay: 7, dueDay: 14, purchases: [] }, fields: moneyFields(['name', 'limit', 'bestDay', 'closingDay', 'dueDay']), save: (d, item) => ({ ...d, cards: [...d.cards, item] }) },
     purchase: {
       title: 'Adicionar parcelamento no cartão',
       label: 'Parcelamento adicionado',
-      initial: { card: data.cards[0]?.name || '', description: '', installmentValue: 0, totalInstallments: 1, paidInstallments: 0, firstDueMonth: ym(today), category: 'Compras' },
-      fields: moneyFields(['card', 'description', 'installmentValue', 'totalInstallments', 'paidInstallments', 'firstDueMonth', 'category'], data),
+      initial: { card: data.cards[0]?.name || '', description: '', date: iso(today), installmentValue: '', totalInstallments: 1, paidInstallments: 0, firstDueMonth: ym(today), category: 'Compras' },
+      fields: moneyFields(['card', 'description', 'date', 'installmentValue', 'totalInstallments', 'paidInstallments', 'firstDueMonth', 'category'], data),
       save: (d, item) => {
         const { card: cardName, ...purchase } = item;
         const normalized = {
           ...purchase,
           value: Number(purchase.installmentValue) * Number(purchase.totalInstallments),
-          installments: Number(purchase.totalInstallments),
-          date: `${purchase.firstDueMonth}-01`
+          installments: Number(purchase.totalInstallments)
         };
         return { ...d, cards: d.cards.map((card) => card.name === cardName ? { ...card, purchases: [...(card.purchases || []), { ...normalized, id: crypto.randomUUID() }] } : card) };
       }
     },
-    goal: { title: 'Adicionar meta', label: 'Meta adicionada', initial: { name: '', target: 0, saved: 0, monthly: 100, deadline: iso(addMonths(today, 12)) }, fields: moneyFields(['name', 'target', 'saved', 'monthly', 'deadline']), save: (d, item) => ({ ...d, goals: [...d.goals, item] }) },
-    debt: { title: 'Adicionar dívida', label: 'Dívida adicionada', initial: { creditor: '', total: 0, remaining: 0, installments: 1, interest: 0, date: iso(today) }, fields: moneyFields(['creditor', 'total', 'remaining', 'installments', 'interest', 'date']), save: (d, item) => ({ ...d, debts: [...d.debts, item] }) },
-    asset: { title: 'Adicionar patrimônio', label: 'Bem adicionado', initial: { type: 'Dinheiro', name: '', value: 0 }, fields: moneyFields(['type', 'name', 'value']), save: (d, item) => ({ ...d, assets: [...d.assets, item] }) }
+    paidInvoice: {
+      title: 'Adicionar fatura paga antiga',
+      label: 'Fatura paga adicionada',
+      initial: { card: data.cards[0]?.name || '', invoiceMonth: ym(addMonths(today, -1)), periodStart: iso(addMonths(today, -1)), periodEnd: iso(today), closingDate: iso(today), dueDate: iso(today), paidAt: iso(today), value: '' },
+      fields: moneyFields(['card', 'invoiceMonth', 'periodStart', 'periodEnd', 'closingDate', 'dueDate', 'paidAt', 'value'], data),
+      save: (d, item) => {
+        const { card, ...invoice } = item;
+        return { ...d, paidInvoices: [...(d.paidInvoices || []), { ...invoice, card, affectsBalance: false, id: crypto.randomUUID() }] };
+      }
+    },
+    goal: { title: 'Adicionar meta', label: 'Meta adicionada', initial: { name: '', target: '', saved: '', monthly: '', deadline: iso(addMonths(today, 12)) }, fields: moneyFields(['name', 'target', 'saved', 'monthly', 'deadline']), save: (d, item) => ({ ...d, goals: [...d.goals, item] }) },
+    debt: { title: 'Adicionar dívida', label: 'Dívida adicionada', initial: { creditor: '', total: '', remaining: '', installments: 1, interest: 0, date: iso(today) }, fields: moneyFields(['creditor', 'total', 'remaining', 'installments', 'interest', 'date']), save: (d, item) => ({ ...d, debts: [...d.debts, item] }) },
+    asset: { title: 'Adicionar patrimônio', label: 'Bem adicionado', initial: { type: 'Dinheiro', name: '', value: '' }, fields: moneyFields(['type', 'name', 'value']), save: (d, item) => ({ ...d, assets: [...d.assets, item] }) }
   };
   return schemas[modal];
 }
 
 function moneyFields(keys, data = {}) {
-  const number = new Set(['value', 'installments', 'currentInstallment', 'dueDay', 'limit', 'bestDay', 'closingDay', 'target', 'saved', 'monthly', 'total', 'remaining', 'interest', 'installmentValue', 'totalInstallments', 'paidInstallments']);
+  const money = new Set(['value', 'limit', 'target', 'saved', 'monthly', 'total', 'remaining', 'installmentValue']);
+  const number = new Set(['installments', 'currentInstallment', 'dueDay', 'bestDay', 'closingDay', 'interest', 'totalInstallments', 'paidInstallments']);
   return keys.map((name) => {
     if (name === 'status') return { name, label: label(name), type: 'select', options: ['recebido', 'pendente', 'pago'] };
     if (name === 'card') return { name, label: 'Cartão', type: 'select', options: (data.cards || []).map((card) => card.name) };
-    return { name, label: label(name), type: name === 'date' || name === 'deadline' ? 'date' : name === 'firstDueMonth' ? 'month' : number.has(name) ? 'number' : 'text' };
+    return { name, label: label(name), type: money.has(name) ? 'money' : ['date', 'deadline', 'periodStart', 'periodEnd', 'closingDate', 'dueDate', 'paidAt'].includes(name) ? 'date' : ['firstDueMonth', 'invoiceMonth'].includes(name) ? 'month' : number.has(name) ? 'number' : 'text' };
   });
 }
 
